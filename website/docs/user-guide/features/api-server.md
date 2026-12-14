@@ -483,6 +483,14 @@ still executing remains visible to status polling, approval, stop control, and
 concurrency accounting until its executor work actually exits. A connected SSE
 subscriber continues draining normally.
 
+A run has one events reader at a time. If the connection drops mid-run, the
+run's buffered events are kept (for the same five-minute window, counted from
+the disconnect) and a client that reconnects resumes with the first event the
+server had not yet written to the old connection, through to the end of the
+run. A new subscriber takes over from any existing one; the older stream
+receives a `: stream superseded` comment and closes, so two readers never
+split a run's events.
+
 ### POST /v1/runs/\{run_id\}/stop
 
 Interrupt a running agent turn. The endpoint returns immediately with `{"status": "stopping"}` while Hermes asks the active agent to stop at the next safe interruption point.
