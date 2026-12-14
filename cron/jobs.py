@@ -31,7 +31,7 @@ try:
     import msvcrt
 except ImportError:  # pragma: no cover - non-Windows
     msvcrt = None
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from hermes_constants import get_hermes_home
 from typing import Optional, Dict, List, Any, Set, Tuple, Union, Collection
@@ -500,6 +500,37 @@ def _apply_skill_fields(job: Dict[str, Any]) -> Dict[str, Any]:
     normalized["skills"] = skills
     normalized["skill"] = skills[0] if skills else None
     return normalized
+
+
+def _normalize_skill_update(updates: Dict[str, Any]) -> None:
+    """Resolve the skill fields of an update into a full replacement, in place.
+
+    Applied BEFORE the update is merged over the stored job, so a singular
+    ``skill`` edit replaces the stored list instead of losing to it (the
+    merged record would otherwise still carry the old ``skills`` list, which
+    ``_normalize_skill_list`` prefers).
+
+    - ``skill`` only: replaces the list with that one skill; empty clears.
+    - ``skills`` only: replaces the list; empty or None clears.
+    - both: ``skills`` (when not None) is the list and ``skill`` must be
+      empty or equal its first entry; anything else is a conflict.
+    """
+    has_skill = "skill" in updates
+    has_skills = "skills" in updates and updates["skills"] is not None
+    if not has_skill and "skills" not in updates:
+        return
+    if has_skills:
+        replacement = _normalize_skill_list(None, updates["skills"])
+        single = str(updates.get("skill") or "").strip() if has_skill else ""
+        if single and (not replacement or replacement[0] != single):
+            raise ValueError(
+                "Conflicting cron skill update: 'skill' must match the first "
+                "entry of 'skills' (or be omitted)."
+            )
+    else:
+        replacement = _normalize_skill_list(updates.get("skill"), None)
+    updates["skills"] = replacement
+    updates["skill"] = replacement[0] if replacement else None
 
 
 def _coerce_job_text(value: Any, fallback: str = "") -> str:
@@ -2295,6 +2326,11 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                     updates["reasoning_effort"]
                 )
 
+            # Resolve singular/plural skill edits into one replacement list
+            # before merging, so `skill` alone can't be shadowed by the
+            # stored `skills` list (R143).
+            _normalize_skill_update(updates)
+
             previous_inference_axes = _normalized_inference_axes(job)
             updated = _apply_skill_fields({**job, **updates})
 
@@ -3161,6 +3197,7 @@ def claim_job_for_fire(
     claim_ttl_seconds: int = 300,
     force: bool = False,
     return_job: bool = False,
+    fire_at: Optional[str] = None,
 ) -> Union[bool, Dict[str, Any]]:
     with _fire_job_lock(job_id) as acquired:
         if not acquired:
@@ -3170,7 +3207,21 @@ def claim_job_for_fire(
             claim_ttl_seconds=claim_ttl_seconds,
             force=force,
             return_job=return_job,
+            fire_at=fire_at,
         )
+
+
+def _normalize_fire_occurrence(fire_at: Any) -> Optional[str]:
+    """Canonical key for one scheduled occurrence (the external scheduler's
+    ``fire_at``), or None when absent. Parseable timestamps are normalized to
+    UTC so equivalent spellings of the same instant compare equal."""
+    if not isinstance(fire_at, str) or not fire_at.strip():
+        return None
+    raw = fire_at.strip()
+    try:
+        return _ensure_aware(datetime.fromisoformat(raw)).astimezone(timezone.utc).isoformat()
+    except Exception:
+        return raw
 
 
 def _claim_job_for_fire_locked(
@@ -3179,6 +3230,7 @@ def _claim_job_for_fire_locked(
     claim_ttl_seconds: int = 300,
     force: bool = False,
     return_job: bool = False,
+    fire_at: Optional[str] = None,
 ) -> Union[bool, Dict[str, Any]]:
     """Atomically claim a job for a single external 'fire' (multi-machine
     at-most-once). Returns True iff THIS caller won the claim.
@@ -3202,7 +3254,16 @@ def _claim_job_for_fire_locked(
     The stale-claim TTL means a machine that crashed after claiming but before
     completing doesn't wedge the job forever — after the TTL another fire can
     reclaim it.
+
+    ``fire_at`` is the scheduled occurrence the external scheduler is
+    delivering (Chronos sends it with every fire). The claim persists the
+    last admitted occurrence as ``last_fire_occurrence`` and loses when the
+    same occurrence is delivered again — e.g. a scheduler retry that arrives
+    after the first run already completed and cleared its ``fire_claim``
+    (R027). A distinct later occurrence still claims normally. Explicit
+    manual fires (``force=True``) are never treated as repeats.
     """
+    occurrence = None if force else _normalize_fire_occurrence(fire_at)
     with _jobs_lock():
         jobs = load_jobs()
         for job in jobs:
@@ -3216,6 +3277,8 @@ def _claim_job_for_fire_locked(
             # gate and atomically resumes the job below.
             if not force and not is_job_runnable(job):
                 return False
+            if occurrence is not None and job.get("last_fire_occurrence") == occurrence:
+                return False  # this scheduled occurrence was already admitted
             now = _hermes_now()
             existing = job.get("fire_claim")
             if existing:
@@ -3242,6 +3305,8 @@ def _claim_job_for_fire_locked(
             # claim merely because hostname + PID are unchanged.
             owner = f"{_machine_id()}:{uuid.uuid4().hex}"
             job["fire_claim"] = {"at": now.isoformat(), "by": owner}
+            if occurrence is not None:
+                job["last_fire_occurrence"] = occurrence
             kind = job.get("schedule", {}).get("kind")
             if kind in {"cron", "interval"}:
                 nxt = compute_next_run(job["schedule"], now.isoformat())

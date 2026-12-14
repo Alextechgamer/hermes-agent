@@ -94,6 +94,124 @@ def _bar_chart(values: List[int], max_width: int = 20) -> List[str]:
     return ["█" * max(1, int(v / peak * max_width)) if v > 0 else "" for v in values]
 
 
+def dashboard_main_usage_by_model(
+    conn: sqlite3.Connection, cutoff: float
+) -> List[Dict[str, Any]]:
+    """Main-loop usage per model for the web Analytics page (R145).
+
+    Same attribution as :meth:`InsightsEngine._compute_model_breakdown`:
+    tokens come from the per-call ``session_model_usage`` rows of the main
+    loop (``task = ''``), so a session that switched models splits across
+    every model it used; whatever the session's aggregate counters hold
+    beyond those rows (legacy data, absolute cumulative updates) is a
+    residual attributed to the session's recorded model. Auxiliary rows are
+    NOT included here — the caller folds them in separately.
+
+    Rows: ``model``, ``input_tokens``, ``output_tokens``, ``estimated_cost``,
+    ``sessions``, ``api_calls`` (model names as stored, not display-trimmed).
+    Raises ``sqlite3.OperationalError`` on a DB without the ``task`` column so
+    the caller can fall back to its per-session grouping.
+    """
+    per_model: Dict[str, Dict[str, Any]] = {}
+
+    def _bucket(model: Optional[str]) -> Dict[str, Any]:
+        name = model or "unknown"
+        if name not in per_model:
+            per_model[name] = {
+                "model": name, "input_tokens": 0, "output_tokens": 0,
+                "estimated_cost": 0.0, "sessions": set(), "api_calls": 0,
+            }
+        return per_model[name]
+
+    usage_rows = conn.execute(
+        "SELECT u.session_id, u.model,"
+        "       SUM(COALESCE(u.input_tokens, 0)) AS input_tokens,"
+        "       SUM(COALESCE(u.output_tokens, 0)) AS output_tokens,"
+        "       COALESCE(SUM(u.estimated_cost_usd), 0) AS estimated_cost,"
+        "       SUM(COALESCE(u.api_call_count, 0)) AS api_calls"
+        " FROM session_model_usage u"
+        " JOIN sessions s ON s.id = u.session_id"
+        " WHERE s.started_at > ? AND COALESCE(u.task, '') = ''"
+        " GROUP BY u.session_id, u.model",
+        (cutoff,),
+    ).fetchall()
+    attributed: Dict[str, Dict[str, float]] = defaultdict(
+        lambda: {"input_tokens": 0, "output_tokens": 0,
+                 "estimated_cost": 0.0, "api_calls": 0}
+    )
+    for r in usage_rows:
+        row = dict(r)
+        b = _bucket(row["model"])
+        b["input_tokens"] += int(row["input_tokens"] or 0)
+        b["output_tokens"] += int(row["output_tokens"] or 0)
+        b["estimated_cost"] += float(row["estimated_cost"] or 0.0)
+        b["api_calls"] += int(row["api_calls"] or 0)
+        b["sessions"].add(row["session_id"])
+        done = attributed[row["session_id"]]
+        for key in ("input_tokens", "output_tokens", "estimated_cost", "api_calls"):
+            done[key] += row[key] or 0
+
+    session_rows = conn.execute(
+        "SELECT id, model, input_tokens, output_tokens, estimated_cost_usd,"
+        "       api_call_count"
+        " FROM sessions WHERE started_at > ? AND model IS NOT NULL",
+        (cutoff,),
+    ).fetchall()
+    for r in session_rows:
+        row = dict(r)
+        done = attributed.get(row["id"], {})
+        inp = max(0, int(row["input_tokens"] or 0) - int(done.get("input_tokens", 0)))
+        out = max(0, int(row["output_tokens"] or 0) - int(done.get("output_tokens", 0)))
+        cost = max(0.0, float(row["estimated_cost_usd"] or 0.0) - float(done.get("estimated_cost", 0.0)))
+        calls = max(0, int(row["api_call_count"] or 0) - int(done.get("api_calls", 0)))
+        if not (inp or out or cost or calls) and row["id"] in attributed:
+            continue
+        b = _bucket(row["model"])
+        b["input_tokens"] += inp
+        b["output_tokens"] += out
+        b["estimated_cost"] += cost
+        b["api_calls"] += calls
+        b["sessions"].add(row["id"])
+
+    result = []
+    for b in per_model.values():
+        entry = dict(b)
+        entry["sessions"] = len(b["sessions"])
+        result.append(entry)
+    result.sort(key=lambda r: r["input_tokens"] + r["output_tokens"], reverse=True)
+    return result
+
+
+def dashboard_aux_usage_by_day(
+    conn: sqlite3.Connection, cutoff: float
+) -> Dict[str, Dict[str, Any]]:
+    """Auxiliary (``task != ''``) usage per session-start day (R145).
+
+    Aux calls never touch the ``sessions`` counters, so the daily and overall
+    dashboard figures must add these to stay consistent with the per-model
+    table. Returns ``{}`` on a DB without the ``task`` column.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT date(s.started_at, 'unixepoch') AS day,"
+            "       SUM(COALESCE(u.input_tokens, 0)) AS input_tokens,"
+            "       SUM(COALESCE(u.output_tokens, 0)) AS output_tokens,"
+            "       SUM(COALESCE(u.cache_read_tokens, 0)) AS cache_read_tokens,"
+            "       SUM(COALESCE(u.reasoning_tokens, 0)) AS reasoning_tokens,"
+            "       COALESCE(SUM(u.estimated_cost_usd), 0) AS estimated_cost,"
+            "       COALESCE(SUM(u.actual_cost_usd), 0) AS actual_cost,"
+            "       SUM(COALESCE(u.api_call_count, 0)) AS api_calls"
+            " FROM session_model_usage u"
+            " JOIN sessions s ON s.id = u.session_id"
+            " WHERE s.started_at > ? AND u.task != ''"
+            " GROUP BY day",
+            (cutoff,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {dict(r)["day"]: dict(r) for r in rows}
+
+
 class InsightsEngine:
     """
     Analyzes session history and produces usage insights.

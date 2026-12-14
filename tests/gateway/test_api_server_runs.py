@@ -341,6 +341,68 @@ class TestRunEvents:
 
 
     @pytest.mark.asyncio
+    async def test_reconnect_after_disconnect_receives_terminal_result(self, adapter):
+        """R028: dropping the events connection mid-run must not discard the
+        run's queue; a reconnecting client still gets the end of the run."""
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent, agent_ready, _ = _make_slow_agent()
+                mock_create.return_value = mock_agent
+
+                resp = await cli.post("/v1/runs", json={"input": "hello"})
+                assert resp.status == 202
+                run_id = (await resp.json())["run_id"]
+                agent_ready.wait(timeout=3.0)
+
+                first = await cli.get(f"/v1/runs/{run_id}/events")
+                assert first.status == 200
+                first.close()
+                await asyncio.sleep(0.1)
+                assert run_id in adapter._run_streams
+
+                second_task = asyncio.ensure_future(
+                    cli.get(f"/v1/runs/{run_id}/events")
+                )
+                await asyncio.sleep(0.1)
+                stop_resp = await cli.post(f"/v1/runs/{run_id}/stop")
+                assert stop_resp.status == 200
+
+                second = await asyncio.wait_for(second_task, timeout=5.0)
+                assert second.status == 200
+                body = await asyncio.wait_for(second.text(), timeout=5.0)
+                assert "stream closed" in body
+        assert run_id not in adapter._run_streams
+
+    @pytest.mark.asyncio
+    async def test_second_subscriber_takes_over_deterministically(self, adapter):
+        """R028: a newer subscriber takes over the stream; the older one is
+        closed instead of silently splitting events with it."""
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent, agent_ready, _ = _make_slow_agent()
+                mock_create.return_value = mock_agent
+
+                resp = await cli.post("/v1/runs", json={"input": "hello"})
+                run_id = (await resp.json())["run_id"]
+                agent_ready.wait(timeout=3.0)
+
+                first = await cli.get(f"/v1/runs/{run_id}/events")
+                assert first.status == 200
+                second_task = asyncio.ensure_future(
+                    cli.get(f"/v1/runs/{run_id}/events")
+                )
+                first_body = await asyncio.wait_for(first.text(), timeout=5.0)
+                assert "superseded" in first_body
+
+                stop_resp = await cli.post(f"/v1/runs/{run_id}/stop")
+                assert stop_resp.status == 200
+                second = await asyncio.wait_for(second_task, timeout=5.0)
+                body = await asyncio.wait_for(second.text(), timeout=5.0)
+                assert "stream closed" in body
+
+    @pytest.mark.asyncio
     async def test_approval_resolve_all_is_scoped_to_target_run(self, auth_adapter):
         """Same client session_id must not let one run approve another run's queue."""
         app = _create_runs_app(auth_adapter)

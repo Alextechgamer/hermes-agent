@@ -156,7 +156,10 @@ There is deliberately no in-dashboard execution fallback. The verifier is
   - `exp` / `nbf` (30s leeway),
   - `purpose == "cron_fire"` — a general agent JWT (no/other purpose) is
     rejected so it can't be replayed against this endpoint.
-- **Body:** `{"job_id": "ab12cd34", "fire_at": "..."}` (only `job_id` is used).
+- **Body:** `{"job_id": "ab12cd34", "fire_at": "..."}`. `fire_at` identifies the
+  scheduled occurrence; the agent records the last admitted occurrence per job
+  and drops a repeat delivery of it (optional — without it only the live claim
+  de-dupes).
 - **Behavior:**
   - invalid/missing/forged/expired/wrong-aud/wrong-purpose token → **401**, no
     execution.
@@ -176,7 +179,8 @@ There is deliberately no in-dashboard execution fallback. The verifier is
 - **Recurring (cron/interval):** on fire, the agent advances `next_run_at`
   (under its store lock) as part of the claim, runs the job, then re-provisions
   a one-shot for the new `next_run_at`. A duplicate relay for the old `fire_at`
-  finds the claim taken / time advanced and is dropped.
+  finds the claim taken (while in flight) or matches the job's recorded
+  `last_fire_occurrence` (after completion) and is dropped.
 - **One-shot (`30m`, `+90s`, etc.):** fires once; `mark_job_run` marks it
   completed. No re-arm.
 - **`repeat.times = N`:** `mark_job_run` deletes the job at the limit, so

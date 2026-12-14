@@ -190,7 +190,13 @@ async def cron_fire_webhook(request: Request):
         # does not retry a fire that is intentionally absent.
         return JSONResponse({"status": "gone", "job_id": job_id}, status_code=200)
 
-    forwarded = await _forward_cron_fire_to_gateway(profile, job_id, auth)
+    fire_at = body.get("fire_at") if isinstance(body, dict) else None
+    if isinstance(fire_at, str) and fire_at.strip():
+        forwarded = await _forward_cron_fire_to_gateway(
+            profile, job_id, auth, fire_at=fire_at
+        )
+    else:
+        forwarded = await _forward_cron_fire_to_gateway(profile, job_id, auth)
     if forwarded is None:
         # Durably stamp the miss on the job record (last_fire_error) so the
         # user and their agent can see "scheduled fire could not reach the

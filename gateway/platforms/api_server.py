@@ -59,7 +59,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Sentinel returned by _resolve_request_profile when a /p/<profile>/ prefix
 # names a profile this gateway does not serve (→ 404). Distinct from None
@@ -292,6 +292,80 @@ class ThreadSafeAsyncQueue(asyncio.Queue):
         # Always constructed inside a running async handler (the SSE
         # request handlers below), so get_running_loop() is safe here.
         self._loop_ref = asyncio.get_running_loop()
+
+
+class _RunEventQueue(asyncio.Queue):
+    """Per-run SSE event queue that can return an item to the FRONT.
+
+    A /v1/runs/{run_id}/events reader that took an event but could not
+    deliver it (client gone mid-write, or a newer reader took over) puts it
+    back with :meth:`put_front_nowait` so the next reader still sees events
+    in order. Uses the documented ``_put``/``_queue`` subclass hooks.
+    """
+
+    _front = False
+
+    def _put(self, item):
+        if self._front:
+            self._queue.appendleft(item)
+        else:
+            self._queue.append(item)
+
+    def put_front_nowait(self, item) -> None:
+        self._front = True
+        try:
+            self.put_nowait(item)
+        finally:
+            self._front = False
+
+
+def _requeue_run_event_front(q: "asyncio.Queue", item: Any) -> None:
+    """Return an undelivered event to the head of a run queue (best effort
+    ordering for plain queues, which only support appending)."""
+    put_front = getattr(q, "put_front_nowait", None)
+    with suppress(Exception):
+        if put_front is not None:
+            put_front(item)
+        else:
+            q.put_nowait(item)
+
+
+async def _next_run_stream_event(
+    q: "asyncio.Queue",
+    superseded: "asyncio.Event",
+    timeout: float,
+) -> Tuple[str, Any]:
+    """Wait for the next run event, a keepalive timeout, or a takeover.
+
+    Returns ``("event", item)``, ``("timeout", None)`` or
+    ``("superseded", None)``. An item is never lost: if a newer reader took
+    over in the same instant an item arrived, the item goes back to the head
+    of the queue for that reader; cancellation leaves queued items in place.
+    """
+    if superseded.is_set():
+        return "superseded", None
+    get_task = asyncio.ensure_future(q.get())
+    sup_task = asyncio.ensure_future(superseded.wait())
+    try:
+        await asyncio.wait(
+            {get_task, sup_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        sup_task.cancel()
+        if not get_task.done():
+            # Queue.get() cancellation never consumes an item.
+            get_task.cancel()
+    if get_task.done() and not get_task.cancelled():
+        item = get_task.result()
+        if superseded.is_set():
+            _requeue_run_event_front(q, item)
+            return "superseded", None
+        return "event", item
+    if superseded.is_set():
+        return "superseded", None
+    return "timeout", None
 
 
 def _sse_frame(data: Any, *, event: str = None, ensure_ascii: bool = True) -> bytes:
@@ -1553,6 +1627,11 @@ class APIServerAdapter(BasePlatformAdapter):
         self._run_streams_created: Dict[str, float] = {}
         # Runs with a connected SSE consumer; their queue is actively draining.
         self._run_stream_subscribers: set[str] = set()
+        # The single current SSE reader per run: (owner token, takeover event).
+        # A newer subscriber (e.g. a client reconnecting after a dropped
+        # connection) takes over; the previous reader is told to stop so two
+        # readers never split one run's events between them.
+        self._run_stream_readers: Dict[str, Tuple[object, "asyncio.Event"]] = {}
         # Active run agent/task references for stop support
         self._active_run_agents: Dict[str, Any] = {}
         self._active_run_tasks: Dict[str, "asyncio.Task"] = {}
@@ -6879,8 +6958,15 @@ class APIServerAdapter(BasePlatformAdapter):
             job_id = (body or {}).get("job_id")
             if not job_id:
                 return web.json_response({"error": "missing job_id"}, status=400)
+            # The scheduled occurrence being delivered. Passed to the claim so
+            # a scheduler retry of an occurrence that already ran (and whose
+            # fire_claim was cleared on completion) is de-duplicated (R027).
+            fire_at = (body or {}).get("fire_at")
+            if not isinstance(fire_at, str) or not fire_at.strip():
+                fire_at = None
 
             from cron.scheduler_provider import (
+                provider_supports_fire_occurrence,
                 provider_supports_split_fire,
                 resolve_cron_scheduler,
             )
@@ -6934,7 +7020,12 @@ class APIServerAdapter(BasePlatformAdapter):
             # Persist the attempt and exact store owner before acknowledging NAS.
             # A failure here is retryable and the reservation remains attached.
             try:
-                claimed_job = await asyncio.to_thread(provider.claim_fire, job_id)
+                if fire_at and provider_supports_fire_occurrence(provider):
+                    claimed_job = await asyncio.to_thread(
+                        provider.claim_fire, job_id, fire_at=fire_at
+                    )
+                else:
+                    claimed_job = await asyncio.to_thread(provider.claim_fire, job_id)
             except Exception as exc:
                 logger.error("cron fire admission failed for %s: %s", job_id, exc)
                 return web.json_response(
@@ -7687,7 +7778,7 @@ class APIServerAdapter(BasePlatformAdapter):
         approval_session_key = run_id
         ephemeral_system_prompt = instructions
         loop = asyncio.get_running_loop()
-        q: "asyncio.Queue[Optional[Dict]]" = asyncio.Queue()
+        q: "asyncio.Queue[Optional[Dict]]" = _RunEventQueue()
         created_at = time.time()
         self._run_streams[run_id] = q
         self._run_streams_created[run_id] = created_at
@@ -8051,7 +8142,7 @@ class APIServerAdapter(BasePlatformAdapter):
             return web.json_response(_openai_error(f"Run not found: {run_id}", code="run_not_found"), status=404)
 
         q = self._run_streams[run_id]
-        self._run_stream_subscribers.add(run_id)
+        token, superseded = self._attach_run_stream_reader(run_id)
 
         response = web.StreamResponse(
             status=200,
@@ -8061,29 +8152,77 @@ class APIServerAdapter(BasePlatformAdapter):
                 "X-Accel-Buffering": "no",
             },
         )
-        await response.prepare(request)
 
+        no_pending = object()
+        pending: Any = no_pending  # taken from the queue, not yet delivered
+        terminated = False
         try:
+            await response.prepare(request)
             while True:
-                try:
-                    event = await asyncio.wait_for(q.get(), timeout=30.0)
-                except asyncio.TimeoutError:
+                kind, event = await _next_run_stream_event(q, superseded, 30.0)
+                if kind == "superseded":
+                    with suppress(Exception):
+                        await response.write(b": stream superseded by a newer subscriber\n\n")
+                    break
+                if kind == "timeout":
                     await response.write(b": keepalive\n\n")
                     continue
+                pending = event
                 if event is None:
                     # Run finished — send final SSE comment and close
                     await response.write(b": stream closed\n\n")
+                    pending = no_pending
+                    terminated = True
                     break
-                payload = _sse_frame(event)
-                await response.write(payload)
+                await response.write(_sse_frame(event))
+                pending = no_pending
         except Exception as exc:
             logger.debug("[api_server] SSE stream error for run %s: %s", run_id, exc)
         finally:
-            self._run_stream_subscribers.discard(run_id)
-            self._run_streams.pop(run_id, None)
-            self._run_streams_created.pop(run_id, None)
+            if pending is not no_pending:
+                # Client went away mid-write: keep the event (or the end
+                # sentinel) for a reconnecting reader.
+                _requeue_run_event_front(q, pending)
+            self._detach_run_stream_reader(run_id, q, token, terminated=terminated)
 
         return response
+
+    def _attach_run_stream_reader(self, run_id: str) -> Tuple[object, "asyncio.Event"]:
+        """Make the caller the run's single SSE reader, taking over from any
+        previous reader (which is signalled to stop without consuming more)."""
+        previous = self._run_stream_readers.get(run_id)
+        if previous is not None:
+            previous[1].set()
+        token = object()
+        superseded = asyncio.Event()
+        self._run_stream_readers[run_id] = (token, superseded)
+        self._run_stream_subscribers.add(run_id)
+        return token, superseded
+
+    def _detach_run_stream_reader(
+        self,
+        run_id: str,
+        q: "asyncio.Queue",
+        token: object,
+        *,
+        terminated: bool,
+    ) -> None:
+        """Release a reader. The run's queue is dropped only once the reader
+        consumed the end-of-run sentinel; a disconnect keeps it so a client
+        can reconnect, with the orphan TTL restarted from now to bound it."""
+        current = self._run_stream_readers.get(run_id)
+        if current is None or current[0] is not token:
+            # Superseded: the newer reader owns the subscription now.
+            return
+        self._run_stream_readers.pop(run_id, None)
+        self._run_stream_subscribers.discard(run_id)
+        if self._run_streams.get(run_id) is not q:
+            return
+        if terminated:
+            self._run_streams.pop(run_id, None)
+            self._run_streams_created.pop(run_id, None)
+        else:
+            self._run_streams_created[run_id] = time.time()
 
 
     async def _handle_run_approval(self, request: "web.Request") -> "web.Response":

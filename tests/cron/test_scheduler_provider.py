@@ -640,3 +640,57 @@ def test_multiplex_ticker_ticks_each_profile_once(tmp_path, monkeypatch):
         f"Expected >= {len(profile_homes)} tick calls, got {len(tick_count)}"
 
 
+
+
+def test_claim_fire_forwards_occurrence_to_store_claim(monkeypatch):
+    """R027: the provider passes the scheduled occurrence through to the
+    store claim so a repeat delivery can be de-duplicated."""
+    import cron.executions as executions
+    import cron.jobs as jobs
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    claims = []
+    monkeypatch.setattr(
+        jobs,
+        "claim_job_for_fire",
+        lambda jid, **kw: claims.append((jid, kw))
+        or {"id": jid, "fire_claim": {"by": "owner"}},
+    )
+    monkeypatch.setattr(
+        executions, "create_execution", lambda jid, source: {"id": "exec-1"},
+    )
+
+    provider = InProcessCronScheduler()
+    assert provider.claim_fire("j1", fire_at="2026-06-18T12:00:00+00:00") is not None
+    assert provider.claim_fire("j1") is not None
+    assert claims == [
+        ("j1", {"return_job": True, "fire_at": "2026-06-18T12:00:00+00:00"}),
+        ("j1", {"return_job": True}),
+    ]
+
+
+def test_fire_occurrence_capability_detects_legacy_claim_fire():
+    from cron.scheduler_provider import (
+        CronScheduler,
+        provider_supports_fire_occurrence,
+    )
+
+    class Current(CronScheduler):
+        @property
+        def name(self):
+            return "current"
+
+        def start(self, stop_event, **kw):
+            pass
+
+    class Legacy(Current):
+        def claim_fire(self, job_id):  # type: ignore[invalid-method-override]
+            return None
+
+    class KeywordSink(Current):
+        def claim_fire(self, job_id, **kwargs):  # type: ignore[invalid-method-override]
+            return None
+
+    assert provider_supports_fire_occurrence(Current()) is True
+    assert provider_supports_fire_occurrence(Legacy()) is False
+    assert provider_supports_fire_occurrence(KeywordSink()) is True

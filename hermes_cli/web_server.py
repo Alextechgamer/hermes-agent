@@ -13544,7 +13544,7 @@ def _gateway_fire_endpoint(profile: str, home: Path) -> str:
 
 
 async def _forward_cron_fire_to_gateway(
-    profile: str, job_id: str, authorization: str
+    profile: str, job_id: str, authorization: str, *, fire_at: Optional[str] = None
 ) -> Optional[Tuple[int, Dict[str, Any]]]:
     """Forward a Chronos fire callback to the gateway api_server on loopback.
 
@@ -13570,11 +13570,16 @@ async def _forward_cron_fire_to_gateway(
     url = _gateway_fire_endpoint(_profile_name, home)
     import httpx
 
+    payload: Dict[str, Any] = {"job_id": job_id}
+    if fire_at:
+        # Keep the scheduled occurrence so the gateway's claim can drop a
+        # retry of an occurrence that already ran (R027).
+        payload["fire_at"] = fire_at
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 url,
-                json={"job_id": job_id},
+                json=payload,
                 headers={"Authorization": authorization},
             )
     except Exception as exc:
@@ -15875,8 +15880,62 @@ def _aux_task_summary(aux_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return result
 
 
+def _add_aux_into_daily(
+    daily: List[Dict[str, Any]], aux_by_day: Dict[str, Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Add auxiliary usage to the per-day rows (R145).
+
+    The daily rows come from the ``sessions`` counters, which hold main-loop
+    usage only, while the per-model table also counts aux calls. Adding the
+    aux rows here keeps the daily, per-model and overall views summing the
+    same records. Days with only aux usage are impossible (aux rows belong to
+    a session started that day), but are handled anyway.
+    """
+    if not aux_by_day:
+        return daily
+    by_day = {row.get("day"): row for row in daily}
+    keys = ("input_tokens", "output_tokens", "cache_read_tokens",
+            "reasoning_tokens", "estimated_cost", "api_calls")
+    for day, aux in aux_by_day.items():
+        row = by_day.get(day)
+        if row is None:
+            row = {"day": day, "sessions": 0, **{k: 0 for k in keys}}
+            by_day[day] = row
+            daily.append(row)
+        for key in keys:
+            row[key] = (row.get(key) or 0) + (aux.get(key) or 0)
+    daily.sort(key=lambda r: r.get("day") or "")
+    return daily
+
+
+def _add_aux_into_totals(
+    totals: Dict[str, Any], aux_rows: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Add auxiliary usage to the overall totals (R145), matching the CLI
+    ``hermes insights`` overview, which also counts aux usage."""
+    pairs = (
+        ("total_input", "input_tokens"),
+        ("total_output", "output_tokens"),
+        ("total_cache_read", "cache_read_tokens"),
+        ("total_reasoning", "reasoning_tokens"),
+        ("total_estimated_cost", "estimated_cost"),
+        ("total_api_calls", "api_calls"),
+    )
+    for total_key, row_key in pairs:
+        totals[total_key] = (totals.get(total_key) or 0) + sum(
+            (r.get(row_key) or 0) for r in aux_rows
+        )
+    return totals
+
+
 def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
-    from agent.insights import InsightsEngine
+    import sqlite3
+
+    from agent.insights import (
+        InsightsEngine,
+        dashboard_aux_usage_by_day,
+        dashboard_main_usage_by_model,
+    )
 
     db = _open_session_db_for_profile(profile, read_only=True)
     try:
@@ -15896,17 +15955,25 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
         """, (cutoff,))
         daily = [dict(r) for r in cur.fetchall()]
 
-        cur2 = db._conn.execute("""
-            SELECT model,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL
-            GROUP BY model ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
-        """, (cutoff,))
-        by_model = [dict(r) for r in cur2.fetchall()]
+        # Main-loop usage per model, attributed per API call so a session
+        # that switched models (`/model`) splits across them instead of
+        # charging everything to its recorded model (R145, same
+        # reconciliation as `hermes insights`). Older DBs without the
+        # per-call task column fall back to per-session grouping.
+        try:
+            by_model = dashboard_main_usage_by_model(db._conn, cutoff)
+        except sqlite3.OperationalError:
+            cur2 = db._conn.execute("""
+                SELECT model,
+                       SUM(input_tokens) as input_tokens,
+                       SUM(output_tokens) as output_tokens,
+                       COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
+                       COUNT(*) as sessions,
+                       SUM(COALESCE(api_call_count, 0)) as api_calls
+                FROM sessions WHERE started_at > ? AND model IS NOT NULL
+                GROUP BY model ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
+            """, (cutoff,))
+            by_model = [dict(r) for r in cur2.fetchall()]
 
         # Fold in auxiliary usage (vision, compression, title_generation, ...)
         # recorded per (model, task) in session_model_usage. Aux calls never
@@ -15928,6 +15995,10 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
             FROM sessions WHERE started_at > ?
         """, (cutoff,))
         totals = dict(cur3.fetchone())
+        # Aux usage is in the per-model table above; count it in the daily
+        # and overall figures too so the three views agree (R145).
+        daily = _add_aux_into_daily(daily, dashboard_aux_usage_by_day(db._conn, cutoff))
+        totals = _add_aux_into_totals(totals, aux_rows)
         usage = InsightsEngine(db).get_usage_breakdown(days=days)
 
         return {
