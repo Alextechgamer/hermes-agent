@@ -172,12 +172,22 @@ class CronScheduler(ABC):
             return False
         return self.fire_claimed(claimed_job, adapters=adapters, loop=loop)
 
-    def claim_fire(self, job_id: str, *, force: bool = False) -> dict | None:
+    def claim_fire(
+        self,
+        job_id: str,
+        *,
+        force: bool = False,
+        fire_at: str | None = None,
+    ) -> dict | None:
         """Durably claim one fire and create its audit attempt before dispatch.
 
         Webhook transports call this synchronously before acknowledging the
         external scheduler, then pass the exact owner-bearing snapshot to
         ``fire_claimed`` in tracked background work.
+
+        ``fire_at`` is the scheduled occurrence the external scheduler is
+        delivering; when given, a repeat delivery of an occurrence that was
+        already admitted loses the claim (see ``claim_job_for_fire``).
         """
         from cron.executions import create_execution, finish_execution
         from cron.jobs import claim_job_for_fire
@@ -186,6 +196,8 @@ class CronScheduler(ABC):
         claim_kwargs = {"return_job": True}
         if force:
             claim_kwargs["force"] = True
+        if fire_at:
+            claim_kwargs["fire_at"] = fire_at
         try:
             claimed_job = claim_job_for_fire(job_id, **claim_kwargs)
         except BaseException as exc:
@@ -280,6 +292,28 @@ def provider_supports_split_fire(provider: Any) -> bool:
     if fire_due_impl is None or fire_due_impl is CronScheduler.fire_due:
         return True
     return False
+
+
+def provider_supports_fire_occurrence(provider: Any) -> bool:
+    """Return whether ``claim_fire`` accepts the additive ``fire_at`` kwarg.
+
+    Signature detection keeps third-party providers written before
+    occurrence de-duplication was added source-compatible; they simply keep
+    the older claim-only semantics.
+    """
+    try:
+        parameters = inspect.signature(provider.claim_fire).parameters.values()
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            parameter.name == "fire_at"
+            and parameter.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for parameter in parameters
+    )
 
 
 def provider_supports_fire_cancel(provider: Any) -> bool:

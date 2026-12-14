@@ -13544,7 +13544,7 @@ def _gateway_fire_endpoint(profile: str, home: Path) -> str:
 
 
 async def _forward_cron_fire_to_gateway(
-    profile: str, job_id: str, authorization: str
+    profile: str, job_id: str, authorization: str, *, fire_at: Optional[str] = None
 ) -> Optional[Tuple[int, Dict[str, Any]]]:
     """Forward a Chronos fire callback to the gateway api_server on loopback.
 
@@ -13570,11 +13570,16 @@ async def _forward_cron_fire_to_gateway(
     url = _gateway_fire_endpoint(_profile_name, home)
     import httpx
 
+    payload: Dict[str, Any] = {"job_id": job_id}
+    if fire_at:
+        # Keep the scheduled occurrence so the gateway's claim can drop a
+        # retry of an occurrence that already ran (R027).
+        payload["fire_at"] = fire_at
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 url,
-                json={"job_id": job_id},
+                json=payload,
                 headers={"Authorization": authorization},
             )
     except Exception as exc:

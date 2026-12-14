@@ -215,3 +215,52 @@ def test_fire_claim_fence_rejects_stale_owner(temp_home):
 
     with fire_claim_fence(job["id"], expected_owner="stale") as owns_claim:
         assert owns_claim is False
+
+
+def test_late_retry_of_completed_occurrence_does_not_rerun(temp_home):
+    """R027: the external scheduler retries an occurrence AFTER its run
+    completed (mark_job_run cleared the fire_claim). The repeat must lose the
+    claim; the next distinct occurrence must still be claimable."""
+    from cron.jobs import claim_job_for_fire, create_job, get_job, mark_job_run
+
+    job = create_job(prompt="x", schedule="every 5m", name="occ")
+    jid = job["id"]
+    first_occurrence = get_job(jid)["next_run_at"]
+
+    assert claim_job_for_fire(jid, fire_at=first_occurrence) is True
+    mark_job_run(jid, success=True)
+    assert get_job(jid).get("fire_claim") is None
+
+    # Late duplicate delivery of the same occurrence → dropped.
+    assert claim_job_for_fire(jid, fire_at=first_occurrence) is False
+
+    # A later, distinct occurrence still runs.
+    next_occurrence = get_job(jid)["next_run_at"]
+    assert next_occurrence != first_occurrence
+    assert claim_job_for_fire(jid, fire_at=next_occurrence) is True
+
+
+def test_occurrence_dedupe_normalizes_equivalent_timestamps(temp_home):
+    from cron.jobs import claim_job_for_fire, create_job, mark_job_run
+
+    job = create_job(prompt="x", schedule="every 5m", name="occ-tz")
+    jid = job["id"]
+    assert claim_job_for_fire(jid, fire_at="2026-06-18T12:00:00+00:00") is True
+    mark_job_run(jid, success=True)
+    # Same instant, different spelling.
+    assert claim_job_for_fire(jid, fire_at="2026-06-18T14:00:00+02:00") is False
+
+
+def test_manual_force_fire_is_not_an_occurrence_repeat(temp_home):
+    """An explicit manual run must not be swallowed by occurrence de-dupe."""
+    from cron.jobs import claim_job_for_fire, create_job, get_job, mark_job_run
+
+    job = create_job(prompt="x", schedule="every 5m", name="occ-manual")
+    jid = job["id"]
+    occurrence = get_job(jid)["next_run_at"]
+    assert claim_job_for_fire(jid, fire_at=occurrence) is True
+    mark_job_run(jid, success=True)
+
+    assert claim_job_for_fire(jid, force=True) is True
+    mark_job_run(jid, success=True)
+    assert claim_job_for_fire(jid, force=True, fire_at=occurrence) is True

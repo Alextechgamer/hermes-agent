@@ -31,7 +31,7 @@ try:
     import msvcrt
 except ImportError:  # pragma: no cover - non-Windows
     msvcrt = None
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from hermes_constants import get_hermes_home
 from typing import Optional, Dict, List, Any, Set, Tuple, Union, Collection
@@ -3161,6 +3161,7 @@ def claim_job_for_fire(
     claim_ttl_seconds: int = 300,
     force: bool = False,
     return_job: bool = False,
+    fire_at: Optional[str] = None,
 ) -> Union[bool, Dict[str, Any]]:
     with _fire_job_lock(job_id) as acquired:
         if not acquired:
@@ -3170,7 +3171,21 @@ def claim_job_for_fire(
             claim_ttl_seconds=claim_ttl_seconds,
             force=force,
             return_job=return_job,
+            fire_at=fire_at,
         )
+
+
+def _normalize_fire_occurrence(fire_at: Any) -> Optional[str]:
+    """Canonical key for one scheduled occurrence (the external scheduler's
+    ``fire_at``), or None when absent. Parseable timestamps are normalized to
+    UTC so equivalent spellings of the same instant compare equal."""
+    if not isinstance(fire_at, str) or not fire_at.strip():
+        return None
+    raw = fire_at.strip()
+    try:
+        return _ensure_aware(datetime.fromisoformat(raw)).astimezone(timezone.utc).isoformat()
+    except Exception:
+        return raw
 
 
 def _claim_job_for_fire_locked(
@@ -3179,6 +3194,7 @@ def _claim_job_for_fire_locked(
     claim_ttl_seconds: int = 300,
     force: bool = False,
     return_job: bool = False,
+    fire_at: Optional[str] = None,
 ) -> Union[bool, Dict[str, Any]]:
     """Atomically claim a job for a single external 'fire' (multi-machine
     at-most-once). Returns True iff THIS caller won the claim.
@@ -3202,7 +3218,16 @@ def _claim_job_for_fire_locked(
     The stale-claim TTL means a machine that crashed after claiming but before
     completing doesn't wedge the job forever — after the TTL another fire can
     reclaim it.
+
+    ``fire_at`` is the scheduled occurrence the external scheduler is
+    delivering (Chronos sends it with every fire). The claim persists the
+    last admitted occurrence as ``last_fire_occurrence`` and loses when the
+    same occurrence is delivered again — e.g. a scheduler retry that arrives
+    after the first run already completed and cleared its ``fire_claim``
+    (R027). A distinct later occurrence still claims normally. Explicit
+    manual fires (``force=True``) are never treated as repeats.
     """
+    occurrence = None if force else _normalize_fire_occurrence(fire_at)
     with _jobs_lock():
         jobs = load_jobs()
         for job in jobs:
@@ -3216,6 +3241,8 @@ def _claim_job_for_fire_locked(
             # gate and atomically resumes the job below.
             if not force and not is_job_runnable(job):
                 return False
+            if occurrence is not None and job.get("last_fire_occurrence") == occurrence:
+                return False  # this scheduled occurrence was already admitted
             now = _hermes_now()
             existing = job.get("fire_claim")
             if existing:
@@ -3242,6 +3269,8 @@ def _claim_job_for_fire_locked(
             # claim merely because hostname + PID are unchanged.
             owner = f"{_machine_id()}:{uuid.uuid4().hex}"
             job["fire_claim"] = {"at": now.isoformat(), "by": owner}
+            if occurrence is not None:
+                job["last_fire_occurrence"] = occurrence
             kind = job.get("schedule", {}).get("kind")
             if kind in {"cron", "interval"}:
                 nxt = compute_next_run(job["schedule"], now.isoformat())

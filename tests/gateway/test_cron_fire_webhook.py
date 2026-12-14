@@ -408,3 +408,40 @@ async def test_fire_without_runner_passes_none_adapters(adapter, monkeypatch):
 
     assert seen.get("job_id") == "no-runner"
     assert seen.get("adapters") is None
+
+
+@pytest.mark.asyncio
+async def test_fire_at_reaches_occurrence_aware_claim(adapter, monkeypatch):
+    """R027: the scheduled occurrence in the body is passed to a claim_fire
+    that accepts it, and ignored (no TypeError) for a legacy claim_fire."""
+
+    class OccurrenceProvider(_SpyProvider):
+        def __init__(self):
+            super().__init__()
+            self.fire_ats = []
+
+        def claim_fire(self, job_id, *, fire_at=None):
+            self.fire_ats.append(fire_at)
+            return super().claim_fire(job_id)
+
+    monkeypatch.setattr(
+        "plugins.cron_providers.chronos.verify.get_fire_verifier",
+        lambda: (lambda **kw: {"purpose": "cron_fire"}),
+    )
+    body = {"job_id": "abc123", "fire_at": "2026-06-18T12:00:00+00:00"}
+
+    aware = OccurrenceProvider()
+    monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", lambda: aware)
+    async with TestClient(TestServer(_create_app(adapter))) as cli:
+        resp = await cli.post("/api/cron/fire",
+                              headers={"Authorization": "Bearer good"}, json=body)
+        assert resp.status == 202
+    assert aware.fire_ats == ["2026-06-18T12:00:00+00:00"]
+
+    legacy = _SpyProvider()
+    monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", lambda: legacy)
+    async with TestClient(TestServer(_create_app(_make_adapter()))) as cli:
+        resp = await cli.post("/api/cron/fire",
+                              headers={"Authorization": "Bearer good"}, json=body)
+        assert resp.status == 202
+    assert legacy.claimed == ["abc123"]

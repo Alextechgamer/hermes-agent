@@ -6879,8 +6879,15 @@ class APIServerAdapter(BasePlatformAdapter):
             job_id = (body or {}).get("job_id")
             if not job_id:
                 return web.json_response({"error": "missing job_id"}, status=400)
+            # The scheduled occurrence being delivered. Passed to the claim so
+            # a scheduler retry of an occurrence that already ran (and whose
+            # fire_claim was cleared on completion) is de-duplicated (R027).
+            fire_at = (body or {}).get("fire_at")
+            if not isinstance(fire_at, str) or not fire_at.strip():
+                fire_at = None
 
             from cron.scheduler_provider import (
+                provider_supports_fire_occurrence,
                 provider_supports_split_fire,
                 resolve_cron_scheduler,
             )
@@ -6934,7 +6941,12 @@ class APIServerAdapter(BasePlatformAdapter):
             # Persist the attempt and exact store owner before acknowledging NAS.
             # A failure here is retryable and the reservation remains attached.
             try:
-                claimed_job = await asyncio.to_thread(provider.claim_fire, job_id)
+                if fire_at and provider_supports_fire_occurrence(provider):
+                    claimed_job = await asyncio.to_thread(
+                        provider.claim_fire, job_id, fire_at=fire_at
+                    )
+                else:
+                    claimed_job = await asyncio.to_thread(provider.claim_fire, job_id)
             except Exception as exc:
                 logger.error("cron fire admission failed for %s: %s", job_id, exc)
                 return web.json_response(
