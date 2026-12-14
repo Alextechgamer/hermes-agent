@@ -92,8 +92,10 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
         # If the node module fails to import for any reason (optional dep
         # missing at import time etc.), leave the subparser present but
         # flag it. The argparse dispatch will surface a clear error.
-        def _node_unavailable(args):
-            print(f"hermes meet node: module unavailable ({e})")
+        # Capture the reason now: Python unbinds ``e`` when the except
+        # block exits, so the deferred callback can't refer to it.
+        def _node_unavailable(args, _reason=f"{type(e).__name__}: {e}"):
+            print(f"hermes meet node: module unavailable ({_reason})")
             return 1
         node_p.set_defaults(func=_node_unavailable)
 
