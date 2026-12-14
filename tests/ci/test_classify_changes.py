@@ -279,6 +279,27 @@ def test_ci_jobs_only_gate_on_detect_outputs_that_detect_actually_declares():
     assert referenced - declared == set(), "job(s) gate on an output detect never declares"
 
 
+def test_aggregate_gate_needs_every_ci_job():
+    """``all-checks-pass`` is the one check branch protection requires, and it
+    only evaluates the results of its own ``needs``. A job left out of that
+    list can fail without failing the gate — that is how a rejected
+    infographic-check still produced a green aggregate (R142). Every job
+    except the gate itself and jobs that run after it must feed it.
+    """
+    jobs = _yaml(".github/workflows/ci.yaml")["jobs"]
+    gate = "all-checks-pass"
+    gate_needs = set(jobs[gate]["needs"])
+
+    def _needs(job: dict) -> set[str]:
+        needs = job.get("needs", [])
+        return {needs} if isinstance(needs, str) else set(needs)
+
+    downstream = {name for name, job in jobs.items() if gate in _needs(job)}
+    expected = set(jobs) - {gate} - downstream
+    assert expected - gate_needs == set(), "job(s) missing from the aggregate gate"
+    assert gate_needs <= set(jobs), "aggregate gate needs a job that does not exist"
+
+
 def _iter_if_expressions(job: object):
     """Yield every ``if:`` string in a job, including inside its steps."""
     if not isinstance(job, dict):
