@@ -155,13 +155,28 @@ class TestDispatchOnceReconciles:
         tid = kb.create_task(conn, title="zombie", assignee="w")
         _orphan_running(conn, tid)
 
+        # max_spawn=0 runs the maintenance passes of a real tick without
+        # spawning anything (a dry run is a pure preview and skips them).
         result = kb.dispatch_once(conn, spawn_fn=lambda *a, **k: (True, ""),
-                                  dry_run=True)
+                                  max_spawn=0)
 
         assert tid in result.reconciled_orphans
         assert conn.execute(
             "SELECT status FROM tasks WHERE id=?", (tid,)
         ).fetchone()["status"] == "ready"
+
+    def test_dry_run_does_not_reconcile_orphans(self, conn):
+        """A dry run is a preview: it must not requeue orphans (R012)."""
+        tid = kb.create_task(conn, title="zombie", assignee="w")
+        _orphan_running(conn, tid)
+
+        result = kb.dispatch_once(conn, spawn_fn=lambda *a, **k: (True, ""),
+                                  dry_run=True)
+
+        assert result.reconciled_orphans == []
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id=?", (tid,)
+        ).fetchone()["status"] == "running"
 
     def test_dispatch_once_reconcile_can_be_disabled(self, conn):
         """kanban.reconcile_orphans=false plumbs through as
@@ -170,7 +185,7 @@ class TestDispatchOnceReconciles:
         _orphan_running(conn, tid)
 
         result = kb.dispatch_once(conn, spawn_fn=lambda *a, **k: (True, ""),
-                                  dry_run=True, reconcile_orphans=False)
+                                  max_spawn=0, reconcile_orphans=False)
 
         assert result.reconciled_orphans == []
         assert conn.execute(

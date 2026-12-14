@@ -754,7 +754,8 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="One dispatcher pass: reclaim stale, promote ready, spawn workers",
     )
     p_disp.add_argument("--dry-run", action="store_true",
-                        help="Don't actually spawn processes; just print what would happen")
+                        help="Preview only: don't spawn, signal workers or change "
+                             "task state; just print what would happen")
     p_disp.add_argument("--max", type=int, default=None,
                         help="Cap number of spawns this pass")
     p_disp.add_argument("--failure-limit", type=int,
