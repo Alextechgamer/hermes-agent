@@ -296,3 +296,94 @@ class TestInsightsAuxTotals:
         models = {m["model"] for m in report["models"]}
         assert {"main-model", "glm-5"} <= models
 
+
+
+def _switched_model_session(db):
+    """One session with main calls on model-a and model-b plus an aux call
+    on model-c; and a legacy-style session whose counters were set with an
+    absolute update (no per-call rows) on model-a."""
+    db.create_session("s1", source="cli")
+    db.update_token_counts(
+        "s1", input_tokens=100, output_tokens=10, model="model-a",
+        billing_provider="p", api_call_count=1,
+    )
+    db.update_token_counts(
+        "s1", input_tokens=200, output_tokens=20, model="model-b",
+        billing_provider="p", api_call_count=1,
+    )
+    db.record_auxiliary_usage(
+        "s1", "compression", model="model-c",
+        billing_provider="p", input_tokens=50, output_tokens=5,
+    )
+    db.create_session("s2", source="cli")
+    db.update_token_counts(
+        "s2", input_tokens=1000, output_tokens=100, model="model-a",
+        billing_provider="p", api_call_count=3, absolute=True,
+    )
+    db.flush_token_counts()
+
+
+class TestDashboardModelReconciliation:
+    """R145: the web Analytics page attributed every main-call token of a
+    session to its single recorded model, and left aux usage out of the
+    daily and overall figures while showing it in the model table."""
+
+    @pytest.fixture(autouse=True)
+    def _offline_pricing(self, monkeypatch):
+        # The CLI comparison runs InsightsEngine.generate(); keep its price
+        # lookups offline — token counts are what these tests compare.
+        import agent.insights as insights
+
+        monkeypatch.setattr(insights, "has_known_pricing", lambda *a, **k: False)
+        monkeypatch.setattr(insights, "_estimate_cost", lambda *a, **k: (0.0, "unknown"))
+
+    def test_main_usage_splits_by_model_with_residual(self, db):
+        from agent.insights import InsightsEngine, dashboard_main_usage_by_model
+
+        _switched_model_session(db)
+        rows = {r["model"]: r for r in dashboard_main_usage_by_model(db._conn, 0)}
+
+        assert set(rows) == {"model-a", "model-b"}  # aux model-c excluded here
+        assert (rows["model-b"]["input_tokens"], rows["model-b"]["output_tokens"]) == (200, 20)
+        # model-a: s1's per-call rows + s2's absolute-counter residual.
+        assert (rows["model-a"]["input_tokens"], rows["model-a"]["output_tokens"]) == (1100, 110)
+        assert rows["model-a"]["sessions"] == 2
+        assert rows["model-b"]["sessions"] == 1
+
+        cli_models = {m["model"]: m for m in InsightsEngine(db).generate(days=30)["models"]}
+        for name, row in rows.items():
+            assert cli_models[name]["input_tokens"] == row["input_tokens"]
+            assert cli_models[name]["output_tokens"] == row["output_tokens"]
+
+    def test_aux_usage_by_day(self, db):
+        from agent.insights import dashboard_aux_usage_by_day
+
+        _switched_model_session(db)
+        by_day = dashboard_aux_usage_by_day(db._conn, 0)
+        assert sum(d["input_tokens"] for d in by_day.values()) == 50
+        assert sum(d["output_tokens"] for d in by_day.values()) == 5
+
+    def test_web_views_agree_with_each_other_and_the_cli(self, db, tmp_path, monkeypatch):
+        import hermes_cli.web_server as web_server
+        from agent.insights import InsightsEngine
+
+        _switched_model_session(db)
+        monkeypatch.setattr(
+            web_server, "_open_session_db_for_profile",
+            lambda profile, read_only=True: SessionDB(tmp_path / "state.db"),
+        )
+        data = web_server._get_usage_analytics(days=30)
+
+        by_model = {r["model"]: r for r in data["by_model"]}
+        assert by_model["model-a"]["input_tokens"] == 1100
+        assert by_model["model-b"]["input_tokens"] == 200
+        assert by_model["model-c"]["input_tokens"] == 50
+
+        model_input = sum(r["input_tokens"] for r in data["by_model"])
+        daily_input = sum(r["input_tokens"] for r in data["daily"])
+        assert data["totals"]["total_input"] == model_input == daily_input == 1350
+        assert data["totals"]["total_output"] == sum(r["output_tokens"] for r in data["daily"]) == 135
+
+        overview = InsightsEngine(db).generate(days=30)["overview"]
+        assert overview["total_input_tokens"] == data["totals"]["total_input"]
+        assert overview["total_output_tokens"] == data["totals"]["total_output"]
