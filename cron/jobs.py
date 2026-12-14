@@ -502,6 +502,37 @@ def _apply_skill_fields(job: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
+def _normalize_skill_update(updates: Dict[str, Any]) -> None:
+    """Resolve the skill fields of an update into a full replacement, in place.
+
+    Applied BEFORE the update is merged over the stored job, so a singular
+    ``skill`` edit replaces the stored list instead of losing to it (the
+    merged record would otherwise still carry the old ``skills`` list, which
+    ``_normalize_skill_list`` prefers).
+
+    - ``skill`` only: replaces the list with that one skill; empty clears.
+    - ``skills`` only: replaces the list; empty or None clears.
+    - both: ``skills`` (when not None) is the list and ``skill`` must be
+      empty or equal its first entry; anything else is a conflict.
+    """
+    has_skill = "skill" in updates
+    has_skills = "skills" in updates and updates["skills"] is not None
+    if not has_skill and "skills" not in updates:
+        return
+    if has_skills:
+        replacement = _normalize_skill_list(None, updates["skills"])
+        single = str(updates.get("skill") or "").strip() if has_skill else ""
+        if single and (not replacement or replacement[0] != single):
+            raise ValueError(
+                "Conflicting cron skill update: 'skill' must match the first "
+                "entry of 'skills' (or be omitted)."
+            )
+    else:
+        replacement = _normalize_skill_list(updates.get("skill"), None)
+    updates["skills"] = replacement
+    updates["skill"] = replacement[0] if replacement else None
+
+
 def _coerce_job_text(value: Any, fallback: str = "") -> str:
     """Coerce legacy/hand-edited nullable cron fields to strings for readers."""
     if value is None:
@@ -2294,6 +2325,11 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                 updates["reasoning_effort"] = _normalize_reasoning_effort(
                     updates["reasoning_effort"]
                 )
+
+            # Resolve singular/plural skill edits into one replacement list
+            # before merging, so `skill` alone can't be shadowed by the
+            # stored `skills` list (R143).
+            _normalize_skill_update(updates)
 
             previous_inference_axes = _normalized_inference_axes(job)
             updated = _apply_skill_fields({**job, **updates})
