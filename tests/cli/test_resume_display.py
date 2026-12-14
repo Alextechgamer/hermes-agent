@@ -323,6 +323,41 @@ class TestPreloadResumedSession:
         assert "safe resume limit is 20000" in output.getvalue()
         mock_db.get_resume_conversations.assert_not_called()
 
+    def test_guard_error_fails_open_and_logs_original_cause(self, caplog):
+        """R144: an unexpected error from the resume guard (e.g. a transient
+        database error) must fail open with a warning naming the real cause,
+        not blow up with a NameError from the fallback itself."""
+        import logging
+        import sqlite3
+
+        cli = _make_cli(resume="flaky-session")
+        mock_db = MagicMock()
+        mock_db.assert_resume_safe = MagicMock(
+            side_effect=sqlite3.OperationalError("database is locked")
+        )
+        cli._session_db = mock_db
+        cli.session_id = "flaky-session"
+
+        with caplog.at_level(logging.WARNING):
+            assert cli._resume_history_limit_error() is None
+
+        assert "database is locked" in caplog.text
+        assert "flaky-session" in caplog.text
+
+    def test_guard_still_blocks_oversized_sessions(self):
+        from hermes_state import SessionResumeTooLargeError
+
+        cli = _make_cli(resume="runaway-session")
+        mock_db = MagicMock()
+        mock_db.assert_resume_safe = MagicMock(
+            side_effect=SessionResumeTooLargeError(20_001)
+        )
+        cli._session_db = mock_db
+
+        error = cli._resume_history_limit_error()
+        assert error is not None
+        assert "safe resume limit is 20000" in error
+
 
 
 # ── Tests for _handle_resume_command recap display ───────────────────
